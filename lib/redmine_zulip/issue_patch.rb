@@ -5,7 +5,7 @@ module RedmineZulip
     # Issue columns rendered in update notifications, in display order.
     # column => [human_attribute_name key, resolver(value)]
     CHANGE_FIELDS = {
-      "assigned_to_id"   => [:assigned_to,     ->(id) { User.find_by(id: id)&.name }],
+      "assigned_to_id"   => [:assigned_to,     ->(id) { Principal.find_by(id: id)&.name }],
       "status_id"        => [:status,          ->(id) { IssueStatus.find_by(id: id)&.name }],
       "priority_id"      => [:priority,        ->(id) { IssuePriority.find_by(id: id)&.name }],
       "tracker_id"       => [:tracker,         ->(id) { Tracker.find_by(id: id)&.name }],
@@ -26,7 +26,7 @@ module RedmineZulip
     included do
       after_commit :notify_assignment, if: proc { |issue|
         issue.zulip_settings.enabled? &&
-          issue.assigned_to_id.present? &&
+          issue.zulip_notifiable_assignee? &&
           issue.assigned_to_id != User.current.id &&
           issue.previous_changes.keys.include?("assigned_to_id")
       }
@@ -34,8 +34,8 @@ module RedmineZulip
       after_commit :notify_unassignment, if: proc { |issue|
         issue.zulip_settings.enabled? &&
           issue.previous_changes.keys.include?("assigned_to_id") &&
-          issue.previous_changes["assigned_to_id"].first.present? &&
-          issue.previous_changes["assigned_to_id"].first != User.current.id
+          issue.previous_changes["assigned_to_id"].first != User.current.id &&
+          issue.zulip_previous_assignee.present?
       }
 
       after_commit :notify_assigned_to_issue_updated, if: proc { |issue|
@@ -43,14 +43,14 @@ module RedmineZulip
           !issue.destroyed? &&
           !issue.previous_changes.include?("id") &&
           !issue.previous_changes.include?("assigned_to_id") &&
-          issue.assigned_to_id.present? &&
+          issue.zulip_notifiable_assignee? &&
           issue.assigned_to_id != User.current.id
       }
 
       after_commit :notify_assigned_to_issue_destroyed, if: proc { |issue|
         issue.zulip_settings.enabled? &&
           issue.destroyed? &&
-          issue.assigned_to_id.present? &&
+          issue.zulip_notifiable_assignee? &&
           issue.assigned_to_id != User.current.id
       }
 
@@ -116,6 +116,20 @@ module RedmineZulip
 
     def zulip_settings
       @_zulip_settings ||= RedmineZulip::Settings.new(self)
+    end
+
+    # Groups (and other non-User principals) have no mail address, so a
+    # direct Zulip message cannot be sent to them.
+    def zulip_notifiable_assignee?
+      assigned_to.is_a?(User) && assigned_to.mail.present?
+    end
+
+    def zulip_previous_assignee
+      previous_id = previous_changes["assigned_to_id"]&.first
+      return nil if previous_id.blank?
+
+      user = User.find_by(id: previous_id)
+      user if user&.mail.present?
     end
 
     private
@@ -199,9 +213,8 @@ module RedmineZulip
     end
 
     def notify_unassignment
-      previous_assigned_to = User.find(
-        previous_changes["assigned_to_id"].first
-      )
+      previous_assigned_to = zulip_previous_assignee
+      return if previous_assigned_to.nil?
       locale = previous_assigned_to.language.present? ?
                  previous_assigned_to.language : Setting.default_language
       message = I18n.t("zulip_notify_unassignment", **{
